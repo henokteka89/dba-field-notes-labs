@@ -1,0 +1,987 @@
+# DeleteSpaceLab: scripts, then raw output in run order
+
+################ scripts/setup.sql
+SET NOCOUNT ON;
+IF DB_ID('DeleteSpaceLab') IS NOT NULL BEGIN RAISERROR('DeleteSpaceLab already exists - stopping',16,1); SET NOEXEC ON; END
+GO
+CREATE DATABASE DeleteSpaceLab
+ON PRIMARY (NAME = DeleteSpaceLab_data, FILENAME = 'D:\SQLData\DeleteSpaceLab.mdf', SIZE = 512MB, FILEGROWTH = 256MB)
+LOG ON (NAME = DeleteSpaceLab_log, FILENAME = 'L:\SQL LOG\DeleteSpaceLab_log.ldf', SIZE = 1GB, FILEGROWTH = 256MB);
+ALTER DATABASE DeleteSpaceLab SET RECOVERY SIMPLE;
+GO
+USE DeleteSpaceLab;
+GO
+CREATE TABLE dbo.Comments
+( Id int NOT NULL CONSTRAINT PK_Comments PRIMARY KEY CLUSTERED,
+  CreationDate datetime NOT NULL, PostId int NOT NULL, Score int NULL,
+  [Text] nvarchar(700) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL, UserId int NULL );
+INSERT dbo.Comments WITH (TABLOCK) (Id, CreationDate, PostId, Score, [Text], UserId)
+SELECT Id, CreationDate, PostId, Score, [Text], UserId FROM StackOverflow2010.dbo.Comments ORDER BY Id;
+CREATE NONCLUSTERED INDEX IX_Comments_PostId ON dbo.Comments (PostId);
+SELECT COUNT_BIG(*) AS rows_copied FROM dbo.Comments;
+SELECT name, recovery_model_desc, is_read_committed_snapshot_on, is_accelerated_database_recovery_on FROM sys.databases WHERE name = 'DeleteSpaceLab';
+GO
+
+################ scripts/pre.sql
+SET NOCOUNT ON;
+SELECT SYSDATETIME() t, num_of_bytes_written b INTO #pre FROM sys.dm_io_virtual_file_stats(DB_ID(), 2);
+SELECT wait_type, waiting_tasks_count c, wait_time_ms ms INTO #w FROM sys.dm_exec_session_wait_stats WHERE session_id = @@SPID;
+GO
+
+################ scripts/post.sql
+GO
+SET NOCOUNT ON;
+SELECT 'STEP' k, DATEDIFF_BIG(ms, p.t, SYSDATETIME()) elapsed_ms, CAST((v.num_of_bytes_written - p.b)/1048576.0 AS decimal(12,1)) log_mb_written
+FROM #pre p CROSS JOIN sys.dm_io_virtual_file_stats(DB_ID(), 2) v;
+PRINT '-- waits in this session during the step';
+SELECT TOP (10) s.wait_type, s.waiting_tasks_count - ISNULL(w.c,0) waits, s.wait_time_ms - ISNULL(w.ms,0) wait_ms
+FROM sys.dm_exec_session_wait_stats s LEFT JOIN #w w ON w.wait_type = s.wait_type
+WHERE s.session_id = @@SPID AND s.waiting_tasks_count > ISNULL(w.c,0) ORDER BY 3 DESC;
+GO
+
+################ scripts/measure.sql
+SET NOCOUNT ON;
+SELECT OBJECT_NAME(p.object_id) tbl, ISNULL(i.name,'(heap)') idx, p.index_id, p.index_level lvl, p.page_count, CAST(p.avg_page_space_used_in_percent AS decimal(5,1)) density_pct,
+ CAST(p.avg_fragmentation_in_percent AS decimal(5,1)) frag_pct, p.record_count, p.ghost_record_count, p.fragment_count, p.alloc_unit_type_desc
+INTO #ps FROM sys.tables t CROSS APPLY sys.dm_db_index_physical_stats(DB_ID(), t.object_id, NULL, NULL, 'DETAILED') p
+JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id;
+PRINT '-- (a) files';
+SELECT name, type_desc, size/128 size_mb, CAST(FILEPROPERTY(name,'SpaceUsed')/128.0 AS decimal(12,1)) used_mb FROM sys.database_files;
+PRINT '-- (b) sp_spaceused';
+EXEC sp_spaceused;
+DECLARE @t sysname, @n nvarchar(300);
+DECLARE c CURSOR LOCAL STATIC FOR SELECT name FROM sys.tables ORDER BY name;
+OPEN c; FETCH c INTO @t;
+WHILE @@FETCH_STATUS = 0 BEGIN SET @n = N'dbo.' + @t; EXEC sp_spaceused @n; FETCH c INTO @t; END
+PRINT '-- (c) dm_db_index_physical_stats DETAILED';
+SELECT * FROM #ps ORDER BY tbl, index_id, lvl;
+SELECT 'SUM' k, '$(label)' label,
+ (SELECT STRING_AGG(CAST(size/128 AS varchar(12)), ' + ') WITHIN GROUP (ORDER BY file_id) FROM sys.database_files WHERE type = 0) data_mb,
+ (SELECT STRING_AGG(CAST(CAST(FILEPROPERTY(name,'SpaceUsed')/128.0 AS decimal(12,1)) AS varchar(20)), ' + ') WITHIN GROUP (ORDER BY file_id) FROM sys.database_files WHERE type = 0) used_mb,
+ (SELECT CAST(SUM(reserved_page_count)/128.0 AS decimal(12,1)) FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID('dbo.$(tbl)')) reserved_mb,
+ page_count, density_pct, frag_pct, record_count, ghost_record_count
+FROM #ps WHERE tbl = '$(tbl)' AND index_id IN (0,1) AND lvl = 0 AND alloc_unit_type_desc = 'IN_ROW_DATA';
+GO
+
+################ scripts/readcost.sql
+SET STATISTICS IO ON;
+SELECT COUNT_BIG(*) AS row_count FROM dbo.Comments WITH (INDEX(1));
+SET STATISTICS IO OFF;
+GO
+
+################ scripts/ghostwait.sql
+SET NOCOUNT ON;
+DECLARE @s datetime2 = SYSDATETIME(), @g bigint = 1, @m varchar(200);
+WHILE 1 = 1
+BEGIN
+  SELECT @g = SUM(ghost_record_count) FROM sys.dm_db_index_physical_stats(DB_ID(), OBJECT_ID('dbo.Comments'), NULL, NULL, 'DETAILED');
+  SET @m = CONCAT('ghost poll: +', DATEDIFF(second, @s, SYSDATETIME()), ' s, ghost_record_count = ', @g); RAISERROR(@m,0,1) WITH NOWAIT;
+  IF @g = 0 OR DATEDIFF(second, @s, SYSDATETIME()) >= 300 BREAK;
+  WAITFOR DELAY '00:00:05';
+END
+GO
+
+################ scripts/settle.sql
+-- large index rebuilds free the old pages in the background (deferred drop), so let that finish before measuring
+CHECKPOINT;
+WAITFOR DELAY '00:00:10';
+GO
+
+################ scripts/step1_scattered_delete.sql
+SET NOCOUNT ON;
+DECLARE @from int = 0, @to int, @deleted bigint = 0;
+WHILE 1 = 1
+BEGIN
+  SELECT @to = MAX(Id) FROM (SELECT TOP (100000) Id FROM dbo.Comments WHERE Id > @from AND Id % 2 = 0 ORDER BY Id) x;
+  IF @to IS NULL BREAK;
+  DELETE dbo.Comments WHERE Id > @from AND Id <= @to AND Id % 2 = 0;
+  SET @deleted += @@ROWCOUNT; SET @from = @to;
+END
+SELECT @deleted AS rows_deleted;
+
+################ scripts/rebuild.sql
+ALTER INDEX ALL ON dbo.Comments REBUILD;
+
+################ scripts/step4_contiguous_delete.sql
+SET NOCOUNT ON;
+DECLARE @half bigint = (SELECT COUNT_BIG(*)/2 FROM dbo.Comments), @cut int, @from int = 0, @to int, @deleted bigint = 0;
+SELECT @cut = MAX(Id) FROM (SELECT TOP (@half) Id FROM dbo.Comments ORDER BY Id) x;
+WHILE @from < @cut
+BEGIN
+  SELECT @to = MAX(Id) FROM (SELECT TOP (100000) Id FROM dbo.Comments WHERE Id > @from AND Id <= @cut ORDER BY Id) x;
+  IF @to IS NULL BREAK;
+  DELETE dbo.Comments WHERE Id > @from AND Id <= @to;
+  SET @deleted += @@ROWCOUNT; SET @from = @to;
+END
+SELECT @cut AS cutoff_id, @deleted AS rows_deleted;
+
+################ scripts/step5_reuse.sql
+SET NOCOUNT ON;
+INSERT dbo.Comments (Id, CreationDate, PostId, Score, [Text], UserId)
+SELECT TOP (300000) s.Id, s.CreationDate, s.PostId, s.Score, s.[Text], s.UserId
+FROM StackOverflow2010.dbo.Comments s
+WHERE NOT EXISTS (SELECT 1 FROM dbo.Comments c WHERE c.Id = s.Id)
+ORDER BY s.Id;
+SELECT @@ROWCOUNT AS rows_inserted;
+
+################ scripts/step6_shrink.sql
+SET NOCOUNT ON;
+DECLARE @target int = CEILING(FILEPROPERTY('DeleteSpaceLab_data','SpaceUsed')/128.0 * 1.10);
+DECLARE @sql nvarchar(200) = CONCAT(N'DBCC SHRINKFILE (DeleteSpaceLab_data, ', @target, N');');
+PRINT @sql; EXEC (@sql);
+
+################ scripts/step8a_move.sql
+ALTER DATABASE DeleteSpaceLab ADD FILEGROUP FG2;
+ALTER DATABASE DeleteSpaceLab ADD FILE (NAME = DeleteSpaceLab_fg2, FILENAME = 'D:\SQLData\DeleteSpaceLab_fg2.ndf', SIZE = 64MB, FILEGROWTH = 64MB) TO FILEGROUP FG2;
+GO
+CREATE UNIQUE CLUSTERED INDEX PK_Comments ON dbo.Comments (Id) WITH (DROP_EXISTING = ON) ON FG2;
+CREATE NONCLUSTERED INDEX IX_Comments_PostId ON dbo.Comments (PostId) WITH (DROP_EXISTING = ON) ON FG2;
+
+################ scripts/step8b_shrink.sql
+DBCC SHRINKFILE (DeleteSpaceLab_data, 64);
+
+################ scripts/step9a_load.sql
+SELECT TOP (1000000) Id, CreationDate, PostId, Score, [Text], UserId INTO dbo.CommentsHeap FROM StackOverflow2010.dbo.Comments ORDER BY Id;
+
+################ scripts/step9b_delete.sql
+DELETE dbo.CommentsHeap;
+SELECT @@ROWCOUNT AS rows_deleted;
+SELECT index_lock_promotion_attempt_count, index_lock_promotion_count FROM sys.dm_db_index_operational_stats(DB_ID(), OBJECT_ID('dbo.CommentsHeap'), 0, NULL);
+
+################ scripts/step9c_load.sql
+SELECT TOP (1000000) Id, CreationDate, PostId, Score, [Text], UserId INTO dbo.CommentsHeap2 FROM StackOverflow2010.dbo.Comments ORDER BY Id;
+
+################ scripts/step9d_delete_tablock.sql
+DELETE dbo.CommentsHeap2 WITH (TABLOCK);
+SELECT @@ROWCOUNT AS rows_deleted;
+SELECT index_lock_promotion_attempt_count, index_lock_promotion_count FROM sys.dm_db_index_operational_stats(DB_ID(), OBJECT_ID('dbo.CommentsHeap2'), 0, NULL);
+
+################ output/00_setup.txt
+Changed database context to 'DeleteSpaceLab'.
+rows_copied
+-----------
+3875183
+name|recovery_model_desc|is_read_committed_snapshot_on|is_accelerated_database_recovery_on
+----|-------------------|-----------------------------|-----------------------------------
+DeleteSpaceLab|SIMPLE|0|0
+
+################ output/00_baseline.txt
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|1536|1372.8
+DeleteSpaceLab_log|LOG|1024|7.7
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2560.00 MB|163.32 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+1405624 KB|1347192 KB|57440 KB|992 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|3875183             |1401872 KB|1345832 KB|55960 KB|80 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|168229|96.9|.0|3875183|0|26|IN_ROW_DATA
+Comments|PK_Comments|1|1|271|99.7|.0|168229|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|43.5|.0|271|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|6705|99.9|.0|3875183|0|5|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|15|93.9|.0|6705|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|3.1|.0|15|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|00_baseline|1536|1372.8|1369.0|168229|96.9|.0|3875183|0
+
+################ output/00_baseline_readcost.txt
+row_count
+---------
+3875183
+
+(1 rows affected)
+Table 'Comments'. Scan count 1, logical reads 168502, physical reads 0, page server reads 0, read-ahead reads 168229, page server read-ahead reads 0, lob logical reads 0, lob physical reads 0, lob page server reads 0, lob read-ahead reads 0, lob page server read-ahead reads 0.
+
+################ output/01a_scattered_delete.txt
+===== 01a_scattered_delete : step1_scattered_delete.sql  2026-12-23 11:30:20
+rows_deleted
+------------
+1937556
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|21135|977.5
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+SLEEP_BPOOL_STEAL|378|5915
+PAGEIOLATCH_EX|7078|4455
+PAGEIOLATCH_SH|301|368
+LOGBUFFER|159|186
+PREEMPTIVE_OS_WRITEFILEGATHER|1|153
+MEMORY_ALLOCATION_EXT|126611|94
+SOS_SCHEDULER_YIELD|1330|70
+RESERVED_MEMORY_ALLOCATION_EXT|12152|36
+WRITE_COMPLETION|8|6
+WRITELOG|21|5
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|1536|1373.3
+DeleteSpaceLab_log|LOG|1280|91.1
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2816.00 MB|162.76 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+1406200 KB|1347224 KB|57544 KB|1432 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1937627             |1401872 KB|1345832 KB|55960 KB|80 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|168229|48.5|.0|1937627|2231|26|IN_ROW_DATA
+Comments|PK_Comments|1|1|271|99.7|.0|168229|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|43.5|.0|271|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|6705|50.0|.0|1937627|0|5|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|15|93.9|.0|6705|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|3.1|.0|15|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|01a_scattered_delete|1536|1373.3|1369.0|168229|48.5|.0|1937627|2231
+
+################ output/01b_ghostwait.txt
+ghost poll: +4 s, ghost_record_count = 0
+
+################ output/01b_after_ghost_cleanup.txt
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|1536|1373.3
+DeleteSpaceLab_log|LOG|1280|91.1
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2816.00 MB|162.76 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+1406200 KB|1347224 KB|57544 KB|1432 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1937627             |1401872 KB|1345832 KB|55960 KB|80 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|168229|48.4|.0|1937627|0|26|IN_ROW_DATA
+Comments|PK_Comments|1|1|271|99.7|.0|168229|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|43.5|.0|271|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|6705|50.0|.0|1937627|0|5|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|15|93.9|.0|6705|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|3.1|.0|15|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|01b_after_ghost_cleanup|1536|1373.3|1369.0|168229|48.4|.0|1937627|0
+
+################ output/02_readcost_after_delete.txt
+row_count
+---------
+1937627
+
+(1 rows affected)
+Table 'Comments'. Scan count 1, logical reads 168502, physical reads 0, page server reads 0, read-ahead reads 126076, page server read-ahead reads 0, lob logical reads 0, lob physical reads 0, lob page server reads 0, lob read-ahead reads 0, lob page server read-ahead reads 0.
+
+################ output/03_rebuild.txt
+===== 03_rebuild : rebuild.sql  2026-12-23 11:30:56
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|6305|4.1
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+PAGEIOLATCH_SH|74|973
+PREEMPTIVE_OS_FILEOPS|3|251
+PAGEIOLATCH_EX|14|229
+SOS_SCHEDULER_YIELD|1068|175
+MEMORY_ALLOCATION_EXT|198466|161
+WRITE_COMPLETION|12|81
+SLEEP_BPOOL_STEAL|5|57
+PREEMPTIVE_OS_FLUSHFILEBUFFERS|3|54
+PREEMPTIVE_OS_SETFILEVALIDDATA|3|42
+WRITELOG|4|22
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|2304|689.1
+DeleteSpaceLab_log|LOG|1280|100.3
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|3584.00 MB|1615.00 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+705536 KB|674328 KB|29600 KB|1608 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1937627             |701136 KB|672928 KB|28008 KB|200 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|84116|96.9|.0|1937627|0|23|IN_ROW_DATA
+Comments|PK_Comments|1|1|136|99.3|.0|84116|0|6|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|21.8|.0|136|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|3353|99.9|.0|1937627|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|8|88.0|.0|3353|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.7|.0|8|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|03_rebuild|2304|689.1|684.7|84116|96.9|.0|1937627|0
+
+################ output/03_readcost_after_rebuild.txt
+row_count
+---------
+1937627
+
+(1 rows affected)
+Table 'Comments'. Scan count 1, logical reads 84254, physical reads 0, page server reads 0, read-ahead reads 1, page server read-ahead reads 0, lob logical reads 0, lob physical reads 0, lob page server reads 0, lob read-ahead reads 0, lob page server read-ahead reads 0.
+
+################ output/04a_contiguous_delete.txt
+===== 04a_contiguous_delete : step4_contiguous_delete.sql  2026-12-23 11:31:17
+cutoff_id|rows_deleted
+---------|------------
+2631465|968813
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|6827|573.6
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+PAGEIOLATCH_EX|1653|1410
+PAGEIOLATCH_SH|384|631
+MEMORY_ALLOCATION_EXT|123768|76
+LOGBUFFER|44|65
+SOS_SCHEDULER_YIELD|709|27
+RESERVED_MEMORY_ALLOCATION_EXT|6155|12
+WRITELOG|10|5
+PREEMPTIVE_OS_QUERYREGISTRY|2|0
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|2304|382.3
+DeleteSpaceLab_log|LOG|1280|673.6
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|3584.00 MB|1921.88 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+391296 KB|359464 KB|29264 KB|2568 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|968814              |386896 KB|358056 KB|27672 KB|1168 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|44757|96.9|.0|968814|53814|22|IN_ROW_DATA
+Comments|PK_Comments|1|1|94|76.4|16.0|44757|0|15|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|15.1|.0|94|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|3353|50.2|.0|968814|5044|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|8|88.0|.0|3353|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.7|.0|8|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|04a_contiguous_delete|2304|382.3|377.8|44757|96.9|.0|968814|53814
+
+################ output/04b_ghostwait.txt
+ghost poll: +1 s, ghost_record_count = 58858
+ghost poll: +6 s, ghost_record_count = 58858
+ghost poll: +11 s, ghost_record_count = 1
+ghost poll: +17 s, ghost_record_count = 1
+ghost poll: +23 s, ghost_record_count = 1
+ghost poll: +28 s, ghost_record_count = 1
+ghost poll: +34 s, ghost_record_count = 1
+ghost poll: +39 s, ghost_record_count = 1
+ghost poll: +44 s, ghost_record_count = 1
+ghost poll: +49 s, ghost_record_count = 1
+ghost poll: +54 s, ghost_record_count = 1
+ghost poll: +59 s, ghost_record_count = 1
+ghost poll: +65 s, ghost_record_count = 1
+ghost poll: +70 s, ghost_record_count = 1
+ghost poll: +75 s, ghost_record_count = 1
+ghost poll: +80 s, ghost_record_count = 1
+ghost poll: +85 s, ghost_record_count = 1
+ghost poll: +90 s, ghost_record_count = 1
+ghost poll: +96 s, ghost_record_count = 1
+ghost poll: +101 s, ghost_record_count = 1
+ghost poll: +106 s, ghost_record_count = 1
+ghost poll: +112 s, ghost_record_count = 1
+ghost poll: +117 s, ghost_record_count = 1
+ghost poll: +122 s, ghost_record_count = 1
+ghost poll: +127 s, ghost_record_count = 1
+ghost poll: +132 s, ghost_record_count = 1
+ghost poll: +137 s, ghost_record_count = 1
+ghost poll: +142 s, ghost_record_count = 1
+ghost poll: +148 s, ghost_record_count = 1
+ghost poll: +153 s, ghost_record_count = 1
+ghost poll: +158 s, ghost_record_count = 1
+ghost poll: +163 s, ghost_record_count = 1
+ghost poll: +169 s, ghost_record_count = 1
+ghost poll: +174 s, ghost_record_count = 1
+ghost poll: +179 s, ghost_record_count = 1
+ghost poll: +185 s, ghost_record_count = 1
+ghost poll: +190 s, ghost_record_count = 1
+ghost poll: +195 s, ghost_record_count = 1
+ghost poll: +201 s, ghost_record_count = 1
+ghost poll: +206 s, ghost_record_count = 1
+ghost poll: +211 s, ghost_record_count = 1
+ghost poll: +216 s, ghost_record_count = 1
+ghost poll: +221 s, ghost_record_count = 1
+ghost poll: +227 s, ghost_record_count = 1
+ghost poll: +232 s, ghost_record_count = 1
+ghost poll: +237 s, ghost_record_count = 1
+ghost poll: +242 s, ghost_record_count = 1
+ghost poll: +247 s, ghost_record_count = 1
+ghost poll: +253 s, ghost_record_count = 1
+ghost poll: +258 s, ghost_record_count = 1
+ghost poll: +263 s, ghost_record_count = 1
+ghost poll: +268 s, ghost_record_count = 1
+ghost poll: +273 s, ghost_record_count = 1
+ghost poll: +279 s, ghost_record_count = 1
+ghost poll: +285 s, ghost_record_count = 1
+ghost poll: +290 s, ghost_record_count = 1
+ghost poll: +295 s, ghost_record_count = 1
+ghost poll: +300 s, ghost_record_count = 1
+
+################ output/04b_after_ghost_cleanup.txt
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|2304|363.4
+DeleteSpaceLab_log|LOG|1280|682.8
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|3584.00 MB|1940.75 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+371968 KB|341136 KB|29088 KB|1744 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|968814              |367568 KB|339704 KB|27496 KB|368 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|42463|96.8|.0|968814|1|10|IN_ROW_DATA
+Comments|PK_Comments|1|1|72|94.7|2.8|42463|0|5|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|11.5|.0|72|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|3353|50.0|.0|968814|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|8|88.0|.0|3353|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.7|.0|8|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|04b_after_ghost_cleanup|2304|363.4|359.0|42463|96.8|.0|968814|1
+
+################ output/05_reuse_insert.txt
+===== 05_reuse_insert : step5_reuse.sql  2026-12-23 11:36:24
+rows_inserted
+-------------
+300000
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|4984|41.3
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+WRITELOG|129|751
+PAGEIOLATCH_SH|40|120
+PAGEIOLATCH_EX|57|104
+WAIT_ON_SYNC_STATISTICS_REFRESH|1|93
+PAGELATCH_SH|18846|80
+SLEEP_BPOOL_STEAL|4|56
+MEMORY_ALLOCATION_EXT|35975|30
+RESERVED_MEMORY_ALLOCATION_EXT|2146|27
+SLEEP_BUFFERPOOL_HELPLW|1|22
+SOS_SCHEDULER_YIELD|589|4
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|2304|458.9
+DeleteSpaceLab_log|LOG|1280|84.1
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|3584.00 MB|1845.19 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+469824 KB|434128 KB|33656 KB|2040 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |465360 KB|432680 KB|32064 KB|616 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|20|IN_ROW_DATA
+Comments|PK_Comments|1|1|111|78.2|1.8|54085|0|9|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|17.8|.0|111|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|3882|56.5|21.3|1268814|0|831|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|11|74.1|45.5|3882|0|4|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|2.3|.0|11|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|05_reuse_insert|2304|458.9|454.5|54085|97.0|.0|1268814|0
+
+################ output/06a_rebuild_before_shrink.txt
+===== 06a_rebuild_before_shrink : rebuild.sql  2026-12-23 11:36:30
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|4312|2.3
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+SLEEP_BPOOL_STEAL|86|1282
+PAGEIOLATCH_SH|152|323
+MEMORY_ALLOCATION_EXT|51321|68
+PAGEIOLATCH_EX|14|44
+SOS_SCHEDULER_YIELD|626|12
+WRITELOG|1|0
+PAGELATCH_SH|2|0
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|2304|444.9
+DeleteSpaceLab_log|LOG|1280|88.1
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|3584.00 MB|1859.19 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+455488 KB|434112 KB|19928 KB|1448 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|11|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|2.3|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|06a_rebuild_before_shrink|2304|444.9|440.5|54085|97.0|.0|1268814|0
+
+################ output/06b_shrinkfile.txt
+===== 06b_shrinkfile : step6_shrink.sql  2026-12-23 11:36:46
+DBCC SHRINKFILE (DeleteSpaceLab_data, 490);
+DbId|FileId|CurrentSize|MinimumSize|UsedPages|EstimatedPages
+----|------|-----------|-----------|---------|--------------
+13|1|62720|62720|56944|56944
+DBCC execution completed. If DBCC printed error messages, contact your system administrator.
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|15691|107.5
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+SLEEP_TASK|2|10017
+PAGEIOLATCH_UP|82|3137
+SLEEP_BPOOL_STEAL|62|927
+PAGEIOLATCH_SH|142|404
+LOGBUFFER|26|139
+WRITELOG|12|81
+MEMORY_ALLOCATION_EXT|31823|53
+PREEMPTIVE_OS_FILEOPS|1|49
+PREEMPTIVE_OS_FLUSHFILEBUFFERS|1|28
+PAGEIOLATCH_EX|4|24
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|490|444.9
+DeleteSpaceLab_log|LOG|1280|67.7
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|1770.00 MB|45.19 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+455488 KB|434112 KB|19928 KB|1448 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|19.9|1268814|0|10768|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|36.8|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|06b_shrinkfile|490|444.9|440.5|54085|97.0|19.9|1268814|0
+
+################ output/07_rebuild_after_shrink.txt
+===== 07_rebuild_after_shrink : rebuild.sql  2026-12-23 11:37:03
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|13206|2.3
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+PAGEIOLATCH_SH|4085|9079
+SLEEP_BPOOL_STEAL|41|623
+PAGEIOLATCH_EX|14|247
+MEMORY_ALLOCATION_EXT|71715|98
+PREEMPTIVE_OS_FILEOPS|2|58
+SOS_SCHEDULER_YIELD|648|32
+PREEMPTIVE_OS_SETFILEVALIDDATA|2|9
+WRITELOG|3|9
+WRITE_COMPLETION|7|4
+PREEMPTIVE_OS_FLUSHFILEBUFFERS|2|1
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|1002|444.9
+DeleteSpaceLab_log|LOG|1280|71.6
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2282.00 MB|557.19 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+455488 KB|434120 KB|19936 KB|1432 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|14|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|.0|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|3|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|07_rebuild_after_shrink|1002|444.9|440.5|54085|97.0|.0|1268814|0
+
+################ output/08a_move_to_fg2.txt
+===== 08a_move_to_fg2 : step8a_move.sql  2026-12-23 11:37:30
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|5947|2.7
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+PAGEIOLATCH_SH|3380|2458
+SLEEP_BPOOL_STEAL|47|703
+PREEMPTIVE_OS_FILEOPS|28|155
+MEMORY_ALLOCATION_EXT|153244|139
+WRITE_COMPLETION|30|25
+PREEMPTIVE_OS_FLUSHFILEBUFFERS|8|22
+SOS_SCHEDULER_YIELD|526|19
+PAGEIOLATCH_EX|11|19
+IO_COMPLETION|13|18
+WRITELOG|15|15
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|1002|4.6
+DeleteSpaceLab_log|LOG|1280|76.0
+DeleteSpaceLab_fg2|ROWS|448|440.6
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2730.00 MB|1005.05 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+455632 KB|434128 KB|19960 KB|1544 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|11|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|.0|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|3|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|08a_move_to_fg2|1002 + 448|4.6 + 440.6|440.5|54085|97.0|.0|1268814|0
+
+################ output/08b_shrink_original.txt
+===== 08b_shrink_original : step8b_shrink.sql  2026-12-23 11:37:47
+DbId|FileId|CurrentSize|MinimumSize|UsedPages|EstimatedPages
+----|------|-----------|-----------|---------|--------------
+13|1|8192|8192|576|576
+DBCC execution completed. If DBCC printed error messages, contact your system administrator.
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|30181|.6
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+SLEEP_TASK|6|30060
+PAGEIOLATCH_SH|100|63
+WRITELOG|13|7
+PAGEIOLATCH_EX|5|1
+MEMORY_ALLOCATION_EXT|595|1
+PREEMPTIVE_OS_FLUSHFILEBUFFERS|1|1
+PREEMPTIVE_OS_FILEOPS|1|0
+SOS_SCHEDULER_YIELD|4|0
+PAGEIOLATCH_UP|6|0
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|64|4.6
+DeleteSpaceLab_log|LOG|1280|76.5
+DeleteSpaceLab_fg2|ROWS|448|440.6
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|1792.00 MB|67.05 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+455632 KB|434128 KB|19960 KB|1544 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|11|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|.0|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|3|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|08b_shrink_original|64 + 448|4.6 + 440.6|440.5|54085|97.0|.0|1268814|0
+
+################ output/09a_heap_load.txt
+===== 09a_heap_load : step9a_load.sql  2026-12-23 11:38:21
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|2494|3.9
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+PAGEIOLATCH_SH|96|438
+MEMORY_ALLOCATION_EXT|361877|275
+SLEEP_BPOOL_STEAL|11|155
+SOS_SCHEDULER_YIELD|413|11
+WRITELOG|4|3
+PAGEIOLATCH_EX|8|1
+PREEMPTIVE_OS_FLUSHFILEBUFFERS|2|1
+WRITE_COMPLETION|8|0
+PREEMPTIVE_OS_SETFILEVALIDDATA|2|0
+PREEMPTIVE_OS_GETDISKFREESPACE|2|0
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|576|333.2
+DeleteSpaceLab_log|LOG|1280|80.4
+DeleteSpaceLab_fg2|ROWS|448|440.6
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2304.00 MB|250.41 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+792152 KB|770616 KB|19968 KB|1568 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+CommentsHeap|1000000             |336520 KB|336480 KB|8 KB|32 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|11|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|.0|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|3|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+CommentsHeap|(heap)|0|0|42060|97.1|.1|1000000|0|6|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|09a_heap_load|576 + 448|333.2 + 440.6|328.6|42060|97.1|.1|1000000|0
+
+################ output/09b_heap_delete.txt
+===== 09b_heap_delete : step9b_delete.sql  2026-12-23 11:38:32
+rows_deleted
+------------
+1000000
+index_lock_promotion_attempt_count|index_lock_promotion_count
+----------------------------------|--------------------------
+4|1
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|3687|416.6
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+PAGEIOLATCH_EX|1818|713
+SLEEP_BPOOL_STEAL|23|439
+MEMORY_ALLOCATION_EXT|90980|67
+LOGBUFFER|6|56
+SOS_SCHEDULER_YIELD|528|38
+PAGEIOLATCH_SH|9|17
+PAGELATCH_SH|1|6
+WRITELOG|1|1
+CMEMTHREAD|3|0
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|576|53.4
+DeleteSpaceLab_log|LOG|1280|496.9
+DeleteSpaceLab_fg2|ROWS|448|440.6
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2304.00 MB|530.23 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+505624 KB|484120 KB|19968 KB|1536 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+CommentsHeap|0                   |49992 KB|49984 KB|8 KB|0 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|11|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|.0|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|3|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+CommentsHeap|(heap)|0|0|6248|.6|.0|0|0|1|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|09b_heap_delete|576 + 448|53.4 + 440.6|48.8|6248|.6|.0|0|0
+
+################ output/09c_heap2_load.txt
+===== 09c_heap2_load : step9c_load.sql  2026-12-23 11:38:39
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|2619|3.9
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+PAGEIOLATCH_SH|97|902
+SLEEP_BPOOL_STEAL|24|372
+MEMORY_ALLOCATION_EXT|47790|42
+SOS_SCHEDULER_YIELD|273|20
+PAGEIOLATCH_EX|9|7
+WRITELOG|2|0
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|576|382.0
+DeleteSpaceLab_log|LOG|1280|500.9
+DeleteSpaceLab_fg2|ROWS|448|440.6
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2304.00 MB|201.59 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+842144 KB|820600 KB|19976 KB|1568 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+CommentsHeap|0                   |49992 KB|49984 KB|8 KB|0 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+CommentsHeap2|1000000             |336520 KB|336480 KB|8 KB|32 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|11|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|.0|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|3|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+CommentsHeap|(heap)|0|0|6248|.6|.0|0|0|1|IN_ROW_DATA
+CommentsHeap2|(heap)|0|0|42060|97.1|.2|1000000|0|9|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|09c_heap2_load|576 + 448|382.0 + 440.6|328.6|42060|97.1|.2|1000000|0
+
+################ output/09d_heap2_delete_tablock.txt
+===== 09d_heap2_delete_tablock : step9d_delete_tablock.sql  2026-12-23 11:38:44
+rows_deleted
+------------
+1000000
+index_lock_promotion_attempt_count|index_lock_promotion_count
+----------------------------------|--------------------------
+36|0
+k|elapsed_ms|log_mb_written
+-|----------|--------------
+STEP|5506|417.7
+-- waits in this session during the step
+wait_type|waits|wait_ms
+---------|-----|-------
+PAGEIOLATCH_EX|3464|2493
+PREEMPTIVE_OS_WRITEFILEGATHER|1|172
+PAGELATCH_UP|1|96
+PAGELATCH_SH|3|62
+PAGEIOLATCH_SH|8|55
+SLEEP_BPOOL_STEAL|1|18
+LOGBUFFER|15|10
+PREEMPTIVE_OS_FILEOPS|1|8
+MEMORY_ALLOCATION_EXT|7025|7
+SOS_SCHEDULER_YIELD|536|4
+-- (a) files
+name|type_desc|size_mb|used_mb
+----|---------|-------|-------
+DeleteSpaceLab_data|ROWS|576|53.4
+DeleteSpaceLab_log|LOG|1536|534.8
+DeleteSpaceLab_fg2|ROWS|448|440.6
+-- (b) sp_spaceused
+database_name|database_size|unallocated space
+-------------|-------------|-----------------
+DeleteSpaceLab|2560.00 MB|530.22 MB
+reserved|data|index_size|unused
+--------|----|----------|------
+505632 KB|484120 KB|19976 KB|1536 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+Comments|1268814             |451088 KB|432680 KB|18336 KB|72 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+CommentsHeap|0                   |49992 KB|49984 KB|8 KB|0 KB
+name|rows|reserved|data|index_size|unused
+----|----|--------|----|----------|------
+CommentsHeap2|0                   |8 KB|0 KB|8 KB|0 KB
+-- (c) dm_db_index_physical_stats DETAILED
+tbl|idx|index_id|lvl|page_count|density_pct|frag_pct|record_count|ghost_record_count|fragment_count|alloc_unit_type_desc
+---|---|--------|---|----------|-----------|--------|------------|------------------|--------------|--------------------
+Comments|PK_Comments|1|0|54085|97.0|.0|1268814|0|11|IN_ROW_DATA
+Comments|PK_Comments|1|1|87|99.8|.0|54085|0|4|IN_ROW_DATA
+Comments|PK_Comments|1|2|1|13.9|.0|87|0|1|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|0|2196|99.9|.0|1268814|0|3|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|1|5|92.2|.0|2196|0|2|IN_ROW_DATA
+Comments|IX_Comments_PostId|2|2|1|1.0|.0|5|0|1|IN_ROW_DATA
+CommentsHeap|(heap)|0|0|6248|.6|.0|0|0|1|IN_ROW_DATA
+CommentsHeap2|(heap)|0|0|0|.0|.0|0|0|0|IN_ROW_DATA
+k|label|data_mb|used_mb|reserved_mb|page_count|density_pct|frag_pct|record_count|ghost_record_count
+-|-----|-------|-------|-----------|----------|-----------|--------|------------|------------------
+SUM|09d_heap2_delete_tablock|576 + 448|53.4 + 440.6|.0|0|.0|.0|0|0
